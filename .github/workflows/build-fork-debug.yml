@@ -1,0 +1,54 @@
+name: Fork Debug Build (HyperOS Fix)
+
+on:
+  push:
+    branches:
+      - 'fix/**'
+      - 'android/rewrite'
+  workflow_dispatch:
+
+jobs:
+  build-debug:
+    runs-on: ubuntu-latest
+    env:
+      GRADLE_OPTS: '-Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC" -Dkotlin.daemon.jvm.options="-Xmx2g,-XX:+UseParallelGC" -Dorg.gradle.workers.max=4'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: 21
+
+      - name: Cache Gradle packages and wrapper
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle/libs.versions.toml') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+
+      - name: Accept SDK Licenses and Install NDK
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "ndk;30.0.14904198" "cmake;3.22.1"
+
+      - name: Build Foss Debug APK
+        working-directory: android
+        run: ./gradlew assembleFossDebug --no-daemon
+
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: LibrePods-foss-debug-hyperos-fix
+          path: android/app/build/outputs/apk/foss/debug/app-foss-debug.apk
+          retention-days: 30
