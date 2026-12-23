@@ -8,8 +8,11 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.appwidget.AppWidgetManager
+import android.bluetooth.BluetoothA2dp
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothHeadset
 import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.ScanSettings
 import android.content.BroadcastReceiver
 import android.content.ComponentName
@@ -304,7 +307,9 @@ class LibrePodsService: Service() {
                 LibrePodsIntents.ACTION_CONNECT -> {
                     val macAddress = intent.getStringExtra(LibrePodsIntents.Extras.MAC_ADDRESS)?.let { MacAddress(it) }
                     val device = devices.value[macAddress]
-                    device?.connect()
+                    device?.let {
+                        serviceCoroutineScope.launch { it.connect() }
+                    }
                 }
                 LibrePodsIntents.ACTION_SET_ANC_MODE -> {
                     val appWidgetId = intent.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, -1)
@@ -349,20 +354,28 @@ class LibrePodsService: Service() {
     override fun onBind(intent: Intent?): IBinder = binder
 
     private fun onDeviceConnected(bluetoothDevice: BluetoothDevice) {
-        if (devices.value[MacAddress(bluetoothDevice.address)]?.connectionState?.value == ConnectionState.CONNECTED) {
+        val mac = MacAddress(bluetoothDevice.address)
+        val existingDevice = devices.value[mac]
+        if (existingDevice != null &&
+            existingDevice.connectionState.value == ConnectionState.CONNECTED &&
+            (existingDevice !is AppleDevice || existingDevice.aacp.isConnected())
+        ) {
             Log.d(TAG, "Device already connected: ${bluetoothDevice.address}")
             return
         }
 
-        val device = devices.value[MacAddress(bluetoothDevice.address)] ?: createDevice(bluetoothDevice)
+        val isNewDevice = existingDevice == null
+        val device = existingDevice ?: createDevice(bluetoothDevice)
 
         if (device == null) {
             Log.d(TAG, "Unsupported device connected: ${bluetoothDevice.address}")
             return
         }
 
-        when (device) {
-            is AppleDevice -> CoroutineScope(Dispatchers.IO).launch {
+        _devices.update { it + (device.macAddress to device) }
+
+        serviceCoroutineScope.launch {
+            if (isNewDevice && device is AppleDevice) {
                 Log.i(TAG, "Loading device ${device.macAddress.toRedactedString()} from db")
 
                 appleRepository.load(device.macAddress)?.let { entity ->
@@ -391,27 +404,23 @@ class LibrePodsService: Service() {
                         settings = settings,
                         metadata = metadata
                     )
-
-                    if (device.settings.value.hrmAlertEnabled) {
-                        device.startHr()
-                    }
                 }
             }
+
+            val connected = device.connect()
+            Log.i(
+                TAG,
+                "Device connect result=$connected: ${device.macAddress.toRedactedString()} (${device.javaClass.simpleName})"
+            )
+            if (connected && isNewDevice && device is AppleDevice && device.settings.value.hrmAlertEnabled) {
+                device.startHr()
+            }
         }
-
-        device.connect()
-
-        Log.i(
-            TAG,
-            "Device connected: ${device.macAddress.toRedactedString()} (${device.javaClass.simpleName})"
-        )
-
-        _devices.update { it + (device.macAddress to device) }
     }
 
     private fun onDeviceDisconnected(mac: MacAddress) {
         Log.i(TAG, "Device disconnected: $mac")
-        val device = devices.value[mac]?: return
+        val device = devices.value[mac] ?: return
         device.disconnect()
         updateDeviceNotification(device = device)
     }
@@ -444,11 +453,13 @@ class LibrePodsService: Service() {
                 BluetoothDevice::class.java
             )
             val action = intent.action
+            val aacpUuid = ParcelUuid.fromString("74ec2172-0bad-4d01-8f77-997b2be0722a")
 
             if (bluetoothDevice != null) {
                 when (action) {
                     BluetoothDevice.ACTION_ACL_CONNECTED -> {
-                        if (bluetoothDevice.uuids == null) {
+                        val uuids = bluetoothDevice.uuids
+                        if (uuids == null || !uuids.contains(aacpUuid)) {
                             bluetoothDevice.fetchUuidsWithSdp()
                         } else {
                             onDeviceConnected(bluetoothDevice)
@@ -462,6 +473,21 @@ class LibrePodsService: Service() {
                     )
 
                     BluetoothDevice.ACTION_UUID -> onDeviceConnected(bluetoothDevice)
+
+                    BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED,
+                    BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED -> {
+                        val profileState = intent.getIntExtra(
+                            BluetoothProfile.EXTRA_STATE,
+                            BluetoothProfile.STATE_DISCONNECTED
+                        )
+                        if (profileState == BluetoothProfile.STATE_CONNECTED) {
+                            val uuids = bluetoothDevice.uuids
+                            if (uuids?.contains(aacpUuid) == true || devices.value.containsKey(MacAddress(bluetoothDevice.address))) {
+                                Log.i(TAG, "Profile connected ($action) for ${bluetoothDevice.address.redactMac()}, ensuring AACP connection")
+                                onDeviceConnected(bluetoothDevice)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -472,6 +498,8 @@ class LibrePodsService: Service() {
             addAction("android.bluetooth.device.action.ACL_CONNECTED")
             addAction("android.bluetooth.device.action.ACL_DISCONNECTED")
             addAction("android.bluetooth.device.action.UUID")
+            addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
         }
 
         registerReceiver(bluetoothReceiver, intentFilter, RECEIVER_EXPORTED)

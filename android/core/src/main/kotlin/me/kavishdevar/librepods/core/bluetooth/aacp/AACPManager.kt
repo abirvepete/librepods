@@ -23,7 +23,10 @@ import android.os.ParcelUuid
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import me.kavishdevar.librepods.core.bluetooth.aacp.packet.AACPPacket
 import me.kavishdevar.librepods.core.bluetooth.aacp.packet.AACPPacketType
@@ -67,95 +70,221 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
-class AACPManager(private val device: AppleDevice) {
+class AACPManager(
+    private val device: AppleDevice,
+    private val onDisconnected: (() -> Unit)? = null
+) {
     private val macParts = device.macAddress.value.split(":")
     private val TAG = "AACPManager[${macParts[0]}:${macParts[1]}:${macParts[2]}]"
 
+    private val socketLock = Any()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
     private var socket: BluetoothSocket? = null
+
+    @Volatile
+    private var closingIntentionally = false
+
+    @Volatile
+    private var sessionActive = false
+
+    @Volatile
+    private var lastReinitTimestampMs = 0L
+
+    private var initJob: Job? = null
+    private var readJob: Job? = null
+    private var reinitJob: Job? = null
 
     private val rtBuddyManager = RTBuddyManager(::sendPacket)
 
-    private suspend fun sendDelayedInitPackets() {
-        socket?.let {
-            while (!it.isConnected) {
-                Log.i(TAG, "waiting for connection...")
-                delay(500.milliseconds)
-            }
-            Log.i(TAG, "initializing connection")
+    fun isConnected(): Boolean = synchronized(socketLock) {
+        val current = socket
+        current != null && sessionActive && current.isConnected
+    }
 
-            connectService4()
-            delay(200.milliseconds)
-            sendSourceFeatureCapabilities()
-            delay(200.milliseconds)
-            sendNotificationRequest()
-            delay(200.milliseconds)
-            sendCountryCode()
-            delay(200.milliseconds)
-            sendRequestMagicKeys((MagicKeyType.IRK.value + MagicKeyType.ENC_KEY.value).toByte())
-        } ?: run {
-            Log.e(TAG, "socket is null after creation")
+    private suspend fun sendDelayedInitPackets(targetSocket: BluetoothSocket) {
+        while (socket === targetSocket && !targetSocket.isConnected) {
+            Log.i(TAG, "waiting for connection...")
+            delay(500.milliseconds)
+        }
+        if (socket !== targetSocket || !sessionActive) {
+            Log.d(TAG, "socket changed or closed before init packets could be sent")
+            return
+        }
+        Log.i(TAG, "initializing connection")
+
+        connectService4()
+        delay(200.milliseconds)
+        if (socket !== targetSocket || !sessionActive) return
+        sendSourceFeatureCapabilities()
+        delay(200.milliseconds)
+        if (socket !== targetSocket || !sessionActive) return
+        sendNotificationRequest()
+        delay(200.milliseconds)
+        if (socket !== targetSocket || !sessionActive) return
+        sendCountryCode()
+        delay(200.milliseconds)
+        if (socket !== targetSocket || !sessionActive) return
+        sendRequestMagicKeys((MagicKeyType.IRK.value + MagicKeyType.ENC_KEY.value).toByte())
+    }
+
+    private fun scheduleSessionReinit(reason: String) {
+        val activeSocket = synchronized(socketLock) { socket } ?: return
+        if (!sessionActive || closingIntentionally) return
+
+        val now = System.currentTimeMillis()
+        if (now - lastReinitTimestampMs < 2_000L) {
+            Log.d(TAG, "Skipping session re-init ($reason): cooldown active")
+            return
+        }
+        lastReinitTimestampMs = now
+
+        reinitJob?.cancel()
+        reinitJob = scope.launch {
+            Log.w(TAG, "Re-initializing AACP session ($reason)")
+            delay(500.milliseconds)
+            if (socket === activeSocket && sessionActive && !closingIntentionally) {
+                sendDelayedInitPackets(activeSocket)
+            }
+        }
+    }
+
+    private fun handleSocketLost(lostSocket: BluetoothSocket, reason: String) {
+        val shouldNotify: Boolean
+        synchronized(socketLock) {
+            if (socket !== lostSocket) return
+            shouldNotify = !closingIntentionally && sessionActive
+            sessionActive = false
+            socket = null
+            initJob?.cancel()
+            initJob = null
+            reinitJob?.cancel()
+            reinitJob = null
+        }
+
+        try {
+            lostSocket.close()
+        } catch (e: Exception) {
+            Log.w(TAG, "Error closing lost socket: ${e.message}")
+        }
+
+        Log.w(TAG, "AACP socket lost ($reason), notify=$shouldNotify")
+        device.updateState {
+            it.copy(
+                battery = it.battery.map { battery ->
+                    battery.copy(status = BatteryStatus.DISCONNECTED)
+                }.toSet(),
+                connectedDevices = emptyList(),
+                controlStates = emptyMap(),
+                aacpPackets = emptyList(),
+                headTrackingState = BuddyState.INACTIVE,
+                hrmState = BuddyState.INACTIVE,
+                currentHeartRate = null
+            )
+        }
+
+        if (shouldNotify) {
+            onDisconnected?.invoke()
         }
     }
 
     fun connect(): Boolean {
-        if (socket != null && socket!!.isConnected) {
-            Log.i(TAG, "Already connected")
-            return true
+        synchronized(socketLock) {
+            val existing = socket
+            if (existing != null && sessionActive && existing.isConnected) {
+                Log.i(TAG, "Already connected")
+                return true
+            }
+            if (existing != null) {
+                try {
+                    existing.close()
+                } catch (_: Exception) {
+                }
+                socket = null
+            }
+            sessionActive = false
+            closingIntentionally = false
+            initJob?.cancel()
+            readJob?.cancel()
+            reinitJob?.cancel()
         }
-        try {
-            socket = device.createSocket(ParcelUuid.fromString("74ec2172-0bad-4d01-8f77-997b2be0722a"),  4097)
+
+        val newSocket = try {
+            device.createSocket(ParcelUuid.fromString("74ec2172-0bad-4d01-8f77-997b2be0722a"), 4097)
         } catch (e: Exception) {
             Log.e(TAG, "failed to create socket", e)
             return false
         }
 
-        socket?.let { socket ->
+        try {
+            Log.i(TAG, "connecting...")
+            newSocket.connect()
+        } catch (e: Exception) {
+            Log.e(TAG, "failed to connect", e)
             try {
-                Log.i(TAG, "connecting...")
-                socket.connect()
-            } catch (e: Exception) {
-                Log.e(TAG, "failed to connect", e)
-                return false
+                newSocket.close()
+            } catch (_: Exception) {
             }
+            return false
+        }
 
-            if (socket.isConnected) {
-                Log.i(TAG, "connected!")
+        if (!newSocket.isConnected) {
+            Log.e(TAG, "socket.connect() returned but isConnected is false")
+            try {
+                newSocket.close()
+            } catch (_: Exception) {
             }
+            return false
+        }
 
-            CoroutineScope(Dispatchers.IO).launch {
-                sendDelayedInitPackets()
-                delay(3.seconds) // just android stuff ig
-                sendDelayedInitPackets()
+        synchronized(socketLock) {
+            socket = newSocket
+            sessionActive = true
+            closingIntentionally = false
+        }
+        Log.i(TAG, "connected!")
+
+        initJob = scope.launch {
+            sendDelayedInitPackets(newSocket)
+            delay(3.seconds) // re-assert ownership in case another client raced during connect
+            if (socket === newSocket && sessionActive && !closingIntentionally) {
+                sendDelayedInitPackets(newSocket)
             }
+        }
 
-            CoroutineScope(Dispatchers.IO).launch {
-                Log.i(TAG, "starting to read data...")
+        readJob = scope.launch {
+            Log.i(TAG, "starting to read data...")
+            val buffer = ByteArray(4096)
+            var lossReason: String? = null
 
-                while (socket.isConnected) {
-                    try {
-                        val buffer = ByteArray(1024)
-                        val bytesRead = socket.inputStream.read(buffer)
-                        var data: ByteArray
-                        if (bytesRead > 0) {
-                            data = buffer.copyOfRange(0, bytesRead)
-                            try {
-                                processPacket(data)
-                            } catch (e: Exception) {
-                                Log.e(TAG, "Error processing received packet: ${e.message}")
-                                e.printStackTrace()
-                            }
-
-                        } else if (bytesRead == -1) {
-                            Log.i("AirPodsService", "socket closed (bytesRead = -1)")
+            while (isActive && socket === newSocket && sessionActive && newSocket.isConnected) {
+                try {
+                    val bytesRead = newSocket.inputStream.read(buffer)
+                    if (bytesRead > 0) {
+                        val data = buffer.copyOfRange(0, bytesRead)
+                        try {
+                            processPacket(data)
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Error processing received packet: ${e.message}", e)
                         }
-                    } catch (e: Exception) {
-                        Log.i(TAG, "Error reading data, we have probably disconnected.")
-                        e.printStackTrace()
+                    } else if (bytesRead == -1) {
+                        Log.i(TAG, "socket closed (bytesRead = -1)")
+                        lossReason = "eof"
+                        break
                     }
+                } catch (e: Exception) {
+                    if (!closingIntentionally) {
+                        Log.w(TAG, "Error reading data, socket disconnected: ${e.message}")
+                    }
+                    lossReason = e.message ?: "read_error"
+                    break
                 }
             }
-        } ?: run {
-            Log.e(TAG, "socket is null after creation")
+
+            if (lossReason != null && socket === newSocket) {
+                handleSocketLost(newSocket, lossReason)
+            }
         }
         return true
     }
@@ -171,17 +300,22 @@ class AACPManager(private val device: AppleDevice) {
     }
 
     fun sendPacket(packet: AACPPacket): Boolean {
-        try {
+        val activeSocket = synchronized(socketLock) {
+            if (!sessionActive) null else socket
+        } ?: run {
+            Log.e(TAG, "Can't send packet: Socket is null")
+            return false
+        }
+
+        return try {
             Log.d(TAG, "Sending packet: ${packet.rawPacket.joinToString(" ") { "%02X".format(it) }}")
 
-            val socket = this.socket ?: run {
-                Log.e(TAG, "Can't send packet: Socket is null")
-                return false
-            }
-
-            if (socket.isConnected) {
-                socket.outputStream?.write(packet.rawPacket)
-                socket.outputStream?.flush()
+            if (activeSocket.isConnected) {
+                synchronized(socketLock) {
+                    if (socket !== activeSocket || !sessionActive) return false
+                    activeSocket.outputStream?.write(packet.rawPacket)
+                    activeSocket.outputStream?.flush()
+                }
 
                 device.updateState {
                     it.copy(
@@ -189,19 +323,40 @@ class AACPManager(private val device: AppleDevice) {
                     )
                 }
 
-                return true
+                true
             } else {
                 Log.d(TAG, "Can't send packet: Socket not initialized or connected")
-                return false
+                handleSocketLost(activeSocket, "send_not_connected")
+                false
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error sending packet: ${e.message}")
-            return false
+            handleSocketLost(activeSocket, "send_error: ${e.message}")
+            false
         }
     }
 
     @OptIn(ExperimentalStdlibApi::class)
     fun processPacket(packet: ByteArray) {
+        if (packet.size >= 4 &&
+            packet[0] == 0x02.toByte() &&
+            packet[1] == 0x00.toByte() &&
+            packet[2] == 0x04.toByte() &&
+            packet[3] == 0x00.toByte()
+        ) {
+            Log.w(TAG, "Received AACP session reset packet (${packet.toHexString()}); scheduling re-init")
+            scheduleSessionReinit("remote_reset_0200")
+            return
+        }
+        if (packet.size >= 4 &&
+            packet[0] == 0x01.toByte() &&
+            packet[1] == 0x00.toByte() &&
+            packet[2] == 0x04.toByte() &&
+            packet[3] == 0x00.toByte()
+        ) {
+            Log.d(TAG, "Received AACP handshake ack (${packet.toHexString()})")
+            return
+        }
         if (!packet.toHexString().startsWith("04000400")) {
             Log.w(
                 TAG, "Received packet does not start with expected header: ${
@@ -1026,13 +1181,25 @@ class AACPManager(private val device: AppleDevice) {
     }
 
     fun disconnect() {
+        val toClose: BluetoothSocket?
+        synchronized(socketLock) {
+            closingIntentionally = true
+            sessionActive = false
+            initJob?.cancel()
+            initJob = null
+            reinitJob?.cancel()
+            reinitJob = null
+            readJob?.cancel()
+            readJob = null
+            toClose = socket
+            socket = null
+        }
         try {
-            socket?.close()
+            toClose?.close()
         } catch (e: Exception) {
             Log.e(TAG, "Error closing socket", e)
         }
         Log.i(TAG, "disconnected")
-        socket = null
         device.updateState {
             it.copy(
                 battery = it.battery.map { battery ->

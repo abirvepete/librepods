@@ -9,6 +9,7 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -17,6 +18,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 import me.kavishdevar.librepods.core.bluetooth.MacAddress
 import me.kavishdevar.librepods.core.bluetooth.aacp.AACPManager
 import me.kavishdevar.librepods.core.bluetooth.aacp.rtbuddy.proto.SensorServiceType
@@ -117,9 +119,70 @@ class AppleDevice(
         if (!_microphoneFrames.tryEmit(frame)) Log.w("AppleDevice", "mic frame buffer full, dropped ts=${frame.timestamp}")
     }
 
-    val aacp = AACPManager(this)
+    private val deviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val isConnecting = AtomicBoolean(false)
+
+    @Volatile
+    private var manualDisconnect = false
+
+    private var reconnectJob: Job? = null
+
+    val aacp = AACPManager(this, onDisconnected = ::handleAacpDisconnected)
     val att = ATTManager(this)
 
+    private fun isAclConnected(): Boolean {
+        return try {
+            val method = BluetoothDevice::class.java.getMethod("isConnected")
+            method.isAccessible = true
+            method.invoke(bluetoothDevice) as? Boolean ?: false
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to query isConnected() for ${macAddress.toRedactedString()}: ${e.message}")
+            false
+        }
+    }
+
+    private fun handleAacpDisconnected() {
+        Log.w(TAG, "AACP disconnected for ${macAddress.toRedactedString()} (manual=$manualDisconnect)")
+        _state.update {
+            it.copy(lastDisconnected = System.currentTimeMillis())
+        }
+        _connectionState.update {
+            ConnectionState.DISCONNECTED
+        }
+
+        if (manualDisconnect) return
+        if (!isAclConnected()) {
+            Log.d(TAG, "ACL already disconnected for ${macAddress.toRedactedString()}, not scheduling AACP reconnect")
+            return
+        }
+
+        scheduleReconnect("aacp_lost_while_acl_up")
+    }
+
+    private fun scheduleReconnect(reason: String) {
+        reconnectJob?.cancel()
+        reconnectJob = deviceScope.launch {
+            val delaysMs = longArrayOf(1_000L, 2_000L, 4_000L, 8_000L, 10_000L)
+            for ((index, waitMs) in delaysMs.withIndex()) {
+                delay(waitMs)
+                if (manualDisconnect) return@launch
+                if (aacp.isConnected()) {
+                    _connectionState.update { ConnectionState.CONNECTED }
+                    return@launch
+                }
+                if (!isAclConnected()) {
+                    Log.d(TAG, "Stopping AACP reconnect ($reason): ACL is disconnected")
+                    return@launch
+                }
+                Log.i(TAG, "Attempting AACP reconnect #${index + 1} for ${macAddress.toRedactedString()} ($reason)")
+                if (connectInternal(fromReconnect = true)) {
+                    Log.i(TAG, "AACP reconnect #${index + 1} succeeded for ${macAddress.toRedactedString()}")
+                    return@launch
+                }
+            }
+            Log.w(TAG, "Exhausted AACP reconnect attempts for ${macAddress.toRedactedString()}")
+        }
+    }
 
     // ik, probably wrong place. TODO
     private val gestureDetector by lazy {
@@ -134,38 +197,78 @@ class AppleDevice(
         }
 
         if (currentState == ConnectionState.AVAILABLE) {
-            connect()
+            deviceScope.launch {
+                connect()
+            }
         }
     }
 
-    override fun connect(): Boolean {
-        _connectionState.update {
-            ConnectionState.CONNECTING
+    override fun connect(): Boolean = connectInternal(fromReconnect = false)
+
+    private fun connectInternal(fromReconnect: Boolean): Boolean {
+        if (aacp.isConnected()) {
+            _connectionState.update { ConnectionState.CONNECTED }
+            return true
+        }
+        if (!isConnecting.compareAndSet(false, true)) {
+            Log.d(TAG, "connect() already in progress for ${macAddress.toRedactedString()}")
+            return false
         }
 
-        val success = aacp.connect() // && att.connect()
-
-        CoroutineScope(Dispatchers.IO).launch {
-            _state.update {
-                it.copy(
-                    loudSoundReductionEnabled = readATTCharacteristic(ATTHandle.LOUD_SOUND_REDUCTION)?.getOrNull(0)?.toInt() == 1,
-                    transparencyData = readATTCharacteristic(ATTHandle.TRANSPARENCY)?: byteArrayOf(),
-                    hearingAidData = readATTCharacteristic(ATTHandle.HEARING_AID)?: byteArrayOf()
-                )
+        return try {
+            manualDisconnect = false
+            if (!fromReconnect) {
+                reconnectJob?.cancel()
+                reconnectJob = null
             }
-        }
 
-        _connectionState.update {
-            if (success) ConnectionState.CONNECTED else ConnectionState.DISCONNECTED
-        }
-        _connectionNumber.update {
-            it + 1
-        }
+            _connectionState.update {
+                ConnectionState.CONNECTING
+            }
 
-        return success
+            val success = aacp.connect() // && att.connect()
+
+            if (success) {
+                deviceScope.launch {
+                    _state.update {
+                        it.copy(
+                            loudSoundReductionEnabled = readATTCharacteristic(ATTHandle.LOUD_SOUND_REDUCTION)?.getOrNull(0)?.toInt() == 1,
+                            transparencyData = readATTCharacteristic(ATTHandle.TRANSPARENCY) ?: byteArrayOf(),
+                            hearingAidData = readATTCharacteristic(ATTHandle.HEARING_AID) ?: byteArrayOf()
+                        )
+                    }
+                }
+
+                _connectionState.update {
+                    ConnectionState.CONNECTED
+                }
+                _connectionNumber.update {
+                    it + 1
+                }
+            } else {
+                _connectionState.update {
+                    ConnectionState.DISCONNECTED
+                }
+                if (!fromReconnect && !manualDisconnect && isAclConnected()) {
+                    scheduleReconnect("connect_failed_while_acl_up")
+                }
+            }
+
+            success
+        } finally {
+            isConnecting.set(false)
+        }
     }
 
     override fun disconnect() {
+        disconnect(disconnectAcl = false)
+    }
+
+    fun disconnect(disconnectAcl: Boolean) {
+        manualDisconnect = true
+        reconnectJob?.cancel()
+        reconnectJob = null
+
         _state.update {
             it.copy(
                 lastDisconnected = System.currentTimeMillis()
@@ -178,7 +281,7 @@ class AppleDevice(
         aacp.disconnect()
 //        att.disconnect()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN) {
+        if (disconnectAcl && Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN) {
             try {
                 bluetoothDevice.disconnect()
             } catch (e: Exception) {
