@@ -209,7 +209,7 @@ fun HeadTrackingScreen(
                 }
 
                 StyledToggle(
-                    label = "Posture alert",
+                    label = stringResource(R.string.posture_alert),
                     checked = settings.postureAlertEnabled,
                     onCheckedChange = { viewModel.setPostureAlertEnabled(it) },
                     enabled = uiState.isPremium || settings.postureAlertEnabled,
@@ -242,11 +242,13 @@ fun HeadTrackingScreen(
                 }
             }
             val gestureTextValue = stringResource(R.string.shake_your_head_or_nod)
+            val yesGestureDetectedText = stringResource(R.string.yes_gesture_detected)
+            val noGestureDetectedText = stringResource(R.string.no_gesture_detected)
             StyledButton(
                 onClick = {
                     gestureText = gestureTextValue
                     coroutineScope.launch {
-                        viewModel.detectHeadGestures { gestureText = if (it) "\"Yes\" gesture detected." else "\"No\" gesture detected." }
+                        viewModel.detectHeadGestures { gestureText = if (it) yesGestureDetectedText else noGestureDetectedText }
                     }
                 },
                 backdrop = backdrop,

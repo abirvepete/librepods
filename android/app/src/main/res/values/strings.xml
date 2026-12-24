@@ -463,4 +463,14 @@
     <string name="show_close_button">Show close button</string>
     <string name="angular_velocity">Angular velocity</string>
     <string name="test_head_gestures">Test Head Gestures</string>
+    <string name="glass_effects">Glass effects</string>
+    <string name="reduce_transparency">Reduce transparency</string>
+    <string name="increase_contrast">Increase contrast</string>
+    <string name="show_borders">Show borders</string>
+    <string name="posture_alert">Posture alert</string>
+    <string name="yes_gesture_detected">\"Yes\" gesture detected.</string>
+    <string name="no_gesture_detected">\"No\" gesture detected.</string>
+    <string name="enable_hearing_aid">Enable Hearing Aid</string>
+    <string name="enable_hearing_aid_warning">Enabling Hearing Aid will disable Headphone Accommodation and Customized Transparency Mode.</string>
+    <string name="enable">Enable</string>
 </resources>
