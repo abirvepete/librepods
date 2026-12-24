@@ -42,9 +42,33 @@ jobs:
           yes | sdkmanager --licenses >/dev/null || true
           sdkmanager "ndk;30.0.14904198" "cmake;3.22.1"
 
+      - name: Configure fixed signing keystore
+        env:
+          FORK_DEBUG_KEYSTORE_BASE64: ${{ secrets.FORK_DEBUG_KEYSTORE_BASE64 }}
+          FORK_DEBUG_STORE_PASSWORD: ${{ secrets.FORK_DEBUG_STORE_PASSWORD }}
+          FORK_DEBUG_KEY_ALIAS: ${{ secrets.FORK_DEBUG_KEY_ALIAS }}
+          FORK_DEBUG_KEY_PASSWORD: ${{ secrets.FORK_DEBUG_KEY_PASSWORD }}
+        run: |
+          if [ -n "$FORK_DEBUG_KEYSTORE_BASE64" ]; then
+            echo "$FORK_DEBUG_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > android/fork-debug.keystore
+            cat <<EOF > android/local.properties
+          RELEASE_STORE_FILE=../fork-debug.keystore
+          RELEASE_STORE_PASSWORD=${FORK_DEBUG_STORE_PASSWORD}
+          RELEASE_KEY_ALIAS=${FORK_DEBUG_KEY_ALIAS}
+          RELEASE_KEY_PASSWORD=${FORK_DEBUG_KEY_PASSWORD}
+          EOF
+            echo "Fixed signing keystore configured."
+          else
+            echo "No fixed keystore secret found; using ephemeral debug keystore."
+          fi
+
       - name: Build Foss Debug APK
         working-directory: android
         run: ./gradlew assembleFossDebug --no-daemon
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f android/fork-debug.keystore android/local.properties
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
