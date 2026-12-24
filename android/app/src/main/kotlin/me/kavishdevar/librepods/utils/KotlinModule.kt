@@ -11,7 +11,6 @@ import androidx.core.net.toUri
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam
-import java.io.IOException
 
 private const val TAG = "LibrePodsHook"
 private const val AACP_PSM = 0x1001 // 4097
@@ -115,7 +114,7 @@ class KotlinModule: XposedModule() {
                     val psm = chain.args.firstOrNull() as? Int
                     if (psm == AACP_PSM) {
                         log(Log.INFO, TAG, "Blocked com.xiaomi.bluetooth $methodName(psm=0x${psm.toString(16)})")
-                        throw IOException("Blocked competing Xiaomi AAP L2CAP socket (psm=0x1001) by LibrePods")
+                        return@intercept null
                     }
                     chain.proceed()
                 }
